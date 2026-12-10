@@ -1,11 +1,12 @@
 -- ═══════════════════════════════════════════════════════════════
---  Video editor site (/edit) — run ONCE in Supabase → SQL Editor.
---  Safe to re-run. Needs the main schema.sql already applied.
+--  Video editor site (/edit) — run in Supabase → SQL Editor.
+--  Safe to re-run any time. Needs the main schema.sql already applied.
 -- ═══════════════════════════════════════════════════════════════
 create table if not exists public.pf_videos (
   id         uuid primary key default gen_random_uuid(),
   title      text not null,
   kind       text not null default 'reel' check (kind in ('reel','long')),
+  category   text,
   url        text not null,
   thumb      text,
   client     text,
@@ -14,6 +15,9 @@ create table if not exists public.pf_videos (
   sort_order int not null default 0,
   created_at timestamptz not null default now()
 );
+
+-- for tables created by the first version (adds the category column)
+alter table public.pf_videos add column if not exists category text;
 
 alter table public.pf_videos enable row level security;
 drop policy if exists "public read videos" on public.pf_videos;

@@ -1,5 +1,5 @@
 'use client';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Session } from '@supabase/supabase-js';
 import { browserClient } from '@/lib/supabase';
 import { DEFAULT_SECTIONS, DEFAULT_SETTINGS, SECTION_LABELS, SECTION_ORDER } from '@/lib/defaults';
@@ -509,7 +509,7 @@ function ReviewForm({ init, isNew, onClose, onSave, say }: { init: Json; isNew: 
 
 
 /* ───────── Videos (video-editor site /edit) ───────── */
-const EMPTY_VIDEO: Json = { title: '', kind: 'reel', url: '', thumb: '', client: '', tag: '', featured: false, sort_order: 0 };
+const EMPTY_VIDEO: Json = { title: '', kind: 'reel', category: '', url: '', thumb: '', client: '', tag: '', featured: false, sort_order: 0 };
 
 function Videos({ say, publish }: { say: (m: string, e?: boolean) => void; publish: (q?: boolean) => Promise<void> }) {
   const [rows, setRows] = useState<Json[] | null>(null);
@@ -529,13 +529,13 @@ function Videos({ say, publish }: { say: (m: string, e?: boolean) => void; publi
   return (
     <div>
       <div className="head-row"><h1 className="h1">Videos</h1><button className="btn-p" onClick={() => setEdit({ ...EMPTY_VIDEO })}>+ Add video</button></div>
-      <p className="muted">Shown on your video site at <a href="/edit" target="_blank" rel="noreferrer">/edit</a>. Paste a YouTube, Vimeo or Google Drive link (Drive file must be shared “Anyone with the link”).</p>
+      <p className="muted">Pick a section for each video. Add or rename sections in Video site → Work → Categories. Shown at <a href="/edit" target="_blank" rel="noreferrer">/edit</a>. Paste a YouTube, Vimeo or Google Drive link (Drive file must be shared “Anyone with the link”).</p>
       {rows === null ? <p className="muted">Loading…</p> : rows.length ? (
         <div className="list" style={{ marginTop: 14 }}>{rows.map((r) => (
           <div className="li" key={r.id}>
             <div className="li-main">
               {r.thumb ? <img className="thumb" src={r.thumb} alt="" /> : <div className="thumb ph">▶</div>}
-              <div><b>{r.title}</b> <span className="tag">{r.kind === 'long' ? 'long' : 'reel'}</span>{r.featured && <span className="tag">featured</span>}<div className="muted sm">{[r.tag, r.client].filter(Boolean).join(' · ') || r.url}</div></div>
+              <div><b>{r.title}</b> <span className="tag">{r.category || (r.kind === 'long' ? 'Long-form' : 'Reels & Shorts')}</span>{r.featured && <span className="tag">featured</span>}<div className="muted sm">{[r.kind === 'long' ? 'horizontal' : 'vertical', r.client].filter(Boolean).join(' · ')}</div></div>
             </div>
             <div className="li-act"><a className="btn-s" href={r.url} target="_blank" rel="noreferrer">Open</a><button className="btn-s" onClick={() => setEdit({ ...EMPTY_VIDEO, ...r })}>Edit</button><button className="btn-s del" onClick={() => remove(r)}>Delete</button></div>
           </div>
@@ -546,15 +546,63 @@ function Videos({ say, publish }: { say: (m: string, e?: boolean) => void; publi
   );
 }
 
+/** grab one frame (and the size) from a video file so we get a thumbnail and the right shape */
+function frameOf(f: File): Promise<{ blob: Blob | null; w: number; h: number }> {
+  return new Promise((res) => {
+    const v = document.createElement('video');
+    const u = URL.createObjectURL(f);
+    const done = (r: { blob: Blob | null; w: number; h: number }) => { URL.revokeObjectURL(u); res(r); };
+    v.muted = true; v.playsInline = true; v.preload = 'auto'; v.src = u;
+    v.onerror = () => done({ blob: null, w: 0, h: 0 });
+    v.onloadeddata = () => { v.currentTime = Math.min(1, (v.duration || 1) / 3); };
+    v.onseeked = () => {
+      const sc = Math.min(1, 720 / Math.max(v.videoWidth, v.videoHeight));
+      const c = document.createElement('canvas');
+      c.width = Math.round(v.videoWidth * sc); c.height = Math.round(v.videoHeight * sc);
+      c.getContext('2d')!.drawImage(v, 0, 0, c.width, c.height);
+      c.toBlob((b) => done({ blob: b, w: v.videoWidth, h: v.videoHeight }), 'image/jpeg', 0.82);
+    };
+    setTimeout(() => done({ blob: null, w: 0, h: 0 }), 15000);
+  });
+}
+
 function VideoForm({ init, onClose, say, onSaved }: { init: Json; onClose: () => void; say: (m: string, e?: boolean) => void; onSaved: () => void }) {
   const [p, setP] = useState<Json>(init);
   const [busy, setBusy] = useState(false);
+  const [cats, setCats] = useState<string[]>(DEFAULT_EDIT.work.categories);
   const set = (k: string, v: Json) => setP((x: Json) => ({ ...x, [k]: v }));
+  useEffect(() => {
+    sb.from('pf_settings').select('value').eq('key', 'edit').maybeSingle().then(({ data }) => {
+      const list = merge(DEFAULT_EDIT, data?.value || {}).work.categories;
+      if (Array.isArray(list) && list.length) setCats(list.map(String));
+    });
+  }, []);
+  const fileRef = useRef<HTMLInputElement>(null);
+  const [up, setUp] = useState('');
+  async function pickVideo(f?: File | null) {
+    if (!f) return;
+    if (f.size > 50 * 1024 * 1024) return say('File is over 50 MB. Export a smaller 1080p version, or use a YouTube link.', true);
+    setUp('Uploading video…');
+    try {
+      const url = await uploadImage(f);
+      const fr = await frameOf(f);
+      setP((x: Json) => ({ ...x, url, kind: fr.w && fr.h ? (fr.h > fr.w ? 'reel' : 'long') : x.kind }));
+      if (!p.thumb && fr.blob) {
+        setUp('Making thumbnail…');
+        const th = await uploadImage(new File([fr.blob], 'thumb.jpg', { type: 'image/jpeg' }));
+        setP((x: Json) => ({ ...x, thumb: th }));
+      }
+      say('Video uploaded');
+    } catch (e: any) { say(e.message || 'Upload failed', true); }
+    setUp('');
+    if (fileRef.current) fileRef.current.value = '';
+  }
+  const catOpts = p.category && !cats.includes(p.category) ? [...cats, p.category] : cats;
   async function save() {
     if (!p.title.trim()) return say('Title is required', true);
     if (!/^https?:\/\//i.test((p.url || '').trim())) return say('Paste a full video link starting with https://', true);
     setBusy(true);
-    const row: Json = { title: p.title.trim(), kind: p.kind === 'long' ? 'long' : 'reel', url: p.url.trim(), thumb: p.thumb || null, client: p.client?.trim() || null, tag: p.tag?.trim() || null, featured: !!p.featured, sort_order: Number(p.sort_order) || 0 };
+    const row: Json = { title: p.title.trim(), kind: p.kind === 'long' ? 'long' : 'reel', category: (p.category || '').trim() || catOpts[0] || null, url: p.url.trim(), thumb: p.thumb || null, client: p.client?.trim() || null, tag: null, featured: !!p.featured, sort_order: Number(p.sort_order) || 0 };
     const res = p.id ? await sb.from('pf_videos').update(row).eq('id', p.id) : await sb.from('pf_videos').insert(row);
     setBusy(false);
     if (res.error) return say(res.error.message, true);
@@ -567,10 +615,16 @@ function VideoForm({ init, onClose, say, onSaved }: { init: Json; onClose: () =>
         <div className="sheet-b">
           <div className="fld"><label className="lbl">Title *</label><input className="in" value={p.title} onChange={(e) => set('title', e.target.value)} /></div>
           <div className="two">
-            <div className="fld"><label className="lbl">Type</label><select className="in" value={p.kind} onChange={(e) => set('kind', e.target.value)}><option value="reel">Reel / Short (vertical)</option><option value="long">Long video (horizontal)</option></select></div>
-            <div className="fld"><label className="lbl">Category label</label><input className="in" placeholder="e.g. UGC Ad, Tech, Podcast" value={p.tag ?? ''} onChange={(e) => set('tag', e.target.value)} /></div>
+            <div className="fld"><label className="lbl">Section / category</label><select className="in" value={p.category || catOpts[0] || ''} onChange={(e) => set('category', e.target.value)}>{catOpts.map((c) => <option key={c} value={c}>{c}</option>)}</select></div>
+            <div className="fld"><label className="lbl">Video shape</label><select className="in" value={p.kind} onChange={(e) => set('kind', e.target.value)}><option value="reel">Vertical (Reels, Shorts)</option><option value="long">Horizontal (16:9)</option></select></div>
           </div>
-          <div className="fld"><label className="lbl">Video link *</label><input className="in" placeholder="https://youtube.com/shorts/… or Drive / Vimeo link" value={p.url} onChange={(e) => set('url', e.target.value)} /></div>
+          <div className="fld"><label className="lbl">Video link *</label><input className="in" placeholder="https://youtube.com/shorts/… or Drive / Vimeo link" value={p.url} onChange={(e) => set('url', e.target.value)} />
+            <div style={{ marginTop: 8, display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+              <button type="button" className="btn-s" disabled={!!up} onClick={() => fileRef.current?.click()}>{up || 'Upload video file instead'}</button>
+              <input ref={fileRef} type="file" accept="video/mp4,video/webm,video/quicktime" hidden onChange={(e) => pickVideo(e.target.files?.[0])} />
+              <span className="muted sm">Uploaded files play with no YouTube branding. Max 50 MB (.mp4 recommended).</span>
+            </div>
+          </div>
           <div className="fld"><label className="lbl">Thumbnail (optional: YouTube and Drive auto-fill)</label><ImageInput value={p.thumb || ''} onChange={(v) => set('thumb', v)} /></div>
           <div className="two">
             <div className="fld"><label className="lbl">Client (optional)</label><input className="in" value={p.client ?? ''} onChange={(e) => set('client', e.target.value)} /></div>
